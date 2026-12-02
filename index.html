@@ -1,0 +1,726 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>Waypoint Editor</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px/1.45 system-ui, sans-serif; display: flex; height: 100vh; overflow: hidden; background: #222; color: #222; }
+  #wrap { flex: 1; position: relative; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; }
+  #status { position: absolute; left: 8px; bottom: 8px; background: rgba(0,0,0,.65); color: #fff; padding: 3px 8px; border-radius: 4px; font-variant-numeric: tabular-nums; pointer-events: none; }
+  #toast { position: absolute; left: 50%; top: 12px; transform: translateX(-50%); background: #333; color: #fff; padding: 6px 14px; border-radius: 5px; display: none; max-width: 70%; }
+  #toast.err { background: #c62828; }
+  aside { width: 320px; background: #f6f6f6; overflow-y: auto; padding: 10px 12px; border-left: 1px solid #ccc; }
+  h2 { font-size: 13px; margin: 14px 0 6px; padding-bottom: 3px; border-bottom: 1px solid #ccc; }
+  h2:first-child { margin-top: 0; }
+  .row { display: flex; gap: 6px; align-items: center; margin: 4px 0; }
+  .row label { width: 72px; color: #555; flex: none; }
+  input[type=number], input[type=text] { width: 100%; padding: 3px 5px; border: 1px solid #bbb; border-radius: 3px; font: inherit; }
+  .row button { flex: none; }
+  button { padding: 4px 8px; border: 1px solid #999; background: #fff; border-radius: 3px; cursor: pointer; font: inherit; }
+  button:hover { background: #eef; }
+  button.primary { background: #1565c0; color: #fff; border-color: #1565c0; font-weight: 600; }
+  button.primary:hover { background: #0d47a1; }
+  button.danger { color: #c62828; border-color: #c62828; }
+  button:disabled { opacity: .4; cursor: default; }
+  .btns { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0; }
+  .mono { font-family: ui-monospace, monospace; font-size: 11px; word-break: break-all; color: #444; }
+  .muted { color: #777; }
+  .warn { color: #6a1b9a; font-weight: 600; }
+  #dirty { color: #c62828; font-weight: 600; }
+  table.keys { border-collapse: collapse; width: 100%; }
+  table.keys td { padding: 1px 3px; vertical-align: top; }
+  table.keys td:first-child { white-space: nowrap; font-family: ui-monospace, monospace; font-size: 11px; color: #333; }
+  .legend span { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin: 0 3px 0 8px; vertical-align: -1px; }
+  textarea { width: 100%; font: 11px ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="cv"></canvas>
+  <div id="status"></div>
+  <div id="toast"></div>
+  <div id="addBanner" style="display:none;position:absolute;left:50%;bottom:12px;transform:translateX(-50%);background:#2e7d32;color:#fff;padding:5px 14px;border-radius:5px;pointer-events:none">追加モード: 空白クリックで選択点の直後に追加 / 点クリックで挿入位置を選び直す / Esc で終了</div>
+</div>
+<aside>
+  <h2>ファイル <span id="dirty"></span> <span id="asInfo" class="muted" style="font-weight:normal;font-size:11px"></span></h2>
+  <div class="mono" id="files"></div>
+  <div class="btns">
+    <button class="primary" id="bSave">保存 (Ctrl+S)</button>
+    <button id="bUndo">元に戻す</button>
+    <button id="bRedo">やり直し</button>
+    <button id="bReload">再読込</button>
+  </div>
+  <div class="row"><label>名前を付けて</label><input type="text" id="saveName" placeholder="例: tsukuba261003_v2"><button id="bSaveAs">保存</button></div>
+  <div class="row"><label></label><label style="width:auto" title="waypoint_server.yaml の waypoints_file / route_file をこのファイルに切り替える"><input type="checkbox" id="switchCfg"> 起動時の読込先もこれに切替</label></div>
+  <div id="counts" class="muted"></div>
+  <div class="legend muted">
+    <span style="background:#1e88e5"></span>route
+    <span style="background:#e53935"></span>stop
+    <span style="background:#9e9e9e"></span>route外
+    <span style="background:#fff;border:2px solid #8e24aa"></span>保護(reconfig)
+    <span style="background:#fff;border:2px solid #ef6c00;border-radius:0"></span>map_changer切替
+  </div>
+
+  <h2>waypoint の追加</h2>
+  <div class="btns"><button id="bAddMode">＋ 追加モード (N)</button></div>
+  <div class="muted">ON の間、地図の空白をクリックすると点を追加。選択中の点の<b>直後</b>に入り、追加した点が選択されるので続けてクリックすれば順に並びます。未選択なら一番近い route の区間に入ります。queue_wait 区間（start の2つ手前〜end）の中には追加できません。</div>
+
+  <h2>選択中の waypoint</h2>
+  <div id="selNone" class="muted">点をクリックして選択</div>
+  <div id="selBox" style="display:none">
+    <div class="row"><label>route番号</label><span id="sIdx"></span></div>
+    <div class="row"><label>id</label><span class="mono" id="sId"></span></div>
+    <div class="row"><label>x [m]</label><input type="number" step="0.1" id="sX"></div>
+    <div class="row"><label>y [m]</label><input type="number" step="0.1" id="sY"></div>
+    <div class="row"><label>yaw [deg]</label><input type="number" step="5" id="sYaw"></div>
+    <div class="row"><label>前/次 距離</label><span id="sDist"></span></div>
+    <div class="row"><label>stop</label><input type="checkbox" id="sStop"></div>
+    <div class="row"><label>goal_radius</label><input type="number" step="0.1" min="0" id="sRad" placeholder="なし (既定値)"></div>
+    <div class="row"><label>その他</label><span class="mono" id="sOther"></span></div>
+    <div id="sProt" class="warn"></div>
+    <div class="btns">
+      <button id="bAlign">向きを次の点へ (A)</button>
+      <button id="bFocus">中央に表示 (F)</button>
+    </div>
+    <div class="row"><label>route位置</label><input type="number" min="1" id="sMoveTo" placeholder="番号"><button id="bMoveTo">移動/挿入</button></div>
+    <div class="btns">
+      <button id="bUnroute">routeから外す</button>
+      <button id="bAppend">route末尾に追加</button>
+      <button class="danger" id="bDelete">削除 (Del)</button>
+    </div>
+  </div>
+
+  <h2>範囲の操作（直線化 / 削除）</h2>
+  <div id="rngNone" class="muted">点を選択し、Shift+クリックでもう一方の端点を指定</div>
+  <div id="rngBox" style="display:none">
+    <div class="row"><label>範囲</label><span id="rngInfo"></span></div>
+    <div class="row"><label></label><label style="width:auto"><input type="checkbox" id="rngEqual"> 等間隔に並べ直す</label></div>
+    <div class="row"><label></label><label style="width:auto"><input type="checkbox" id="rngYaw" checked> 中間点の向きを直線方向に</label></div>
+    <div class="btns">
+      <button class="primary" id="bStraight">直線化 (L)</button>
+      <button id="bRngClear">範囲解除</button>
+    </div>
+    <div class="muted">端点2つは動かしません。中間点は route 上の元の距離の比率を保って直線上に移します（等間隔ONなら均等）。</div>
+    <div class="row" style="margin-top:8px"><label></label><label style="width:auto"><input type="checkbox" id="rngDelEnds" checked> 端点2つも削除する</label></div>
+    <div class="btns">
+      <button class="danger" id="bRngDelete">範囲を削除 (Shift+Del)</button>
+    </div>
+  </div>
+
+  <h2>移動</h2>
+  <div class="row"><label>route番号</label><input type="number" min="1" id="jump"><button id="bJump">選択</button></div>
+  <div class="row" title="count_of_skip_ids"><label>skip ids</label><input type="number" min="0" id="skip"></div>
+
+  <h2>操作</h2>
+  <table class="keys">
+    <tr><td>ドラッグ(空白)</td><td>地図をスクロール</td></tr>
+    <tr><td>ホイール</td><td>拡大 / 縮小</td></tr>
+    <tr><td>クリック</td><td>点を選択</td></tr>
+    <tr><td>点をドラッグ</td><td>移動</td></tr>
+    <tr><td>Shift+ドラッグ</td><td>選択点の向きをマウス方向へ（空白部分から）</td></tr>
+    <tr><td>Shift+クリック(点)</td><td>直線化する範囲のもう一方の端点に指定</td></tr>
+    <tr><td>L</td><td>範囲を直線化</td></tr>
+    <tr><td>Shift+Del</td><td>範囲を削除</td></tr>
+    <tr><td>N</td><td>追加モード ON/OFF</td></tr>
+    <tr><td>Ctrl+クリック</td><td>新しい点を<b>選択点の直後</b>に挿入（未選択なら末尾）。続けて押すと連続で配置</td></tr>
+    <tr><td>Alt+クリック</td><td>route の線の上に点を挿入（その区間の間に入る）</td></tr>
+    <tr><td>[ / ]</td><td>route の前 / 次の点を選択</td></tr>
+    <tr><td>A</td><td>向きを次の点の方向に</td></tr>
+    <tr><td>S</td><td>stop 切替</td></tr>
+    <tr><td>Del</td><td>選択点を削除</td></tr>
+    <tr><td>Esc</td><td>選択解除</td></tr>
+    <tr><td>Ctrl+Z / Ctrl+Y</td><td>元に戻す / やり直し</td></tr>
+  </table>
+</aside>
+
+<script>
+'use strict';
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const $ = id => document.getElementById(id);
+const img = new Image();
+
+let M = null;               // map meta
+let wps = new Map();        // id -> waypoint (map coords)
+let route = [];             // ids
+let skip = 0;
+let reconfig = {};          // id -> [area names]
+let sel = null;
+let sel2 = null;
+let zones = [];              // queue_wait 区間 [{name, ids}]
+let zoneOf = new Map();      // id -> 区間名
+let addMode = false;            // 範囲のもう一方の端点
+let view = { s: 1, tx: 0, ty: 0 };
+let undoStack = [], redoStack = [];
+let dirty = false;
+let drag = null;            // {mode, ...}
+let mouse = { x: 0, y: 0 };
+let routeIndex = new Map(); // id -> index
+
+// ---------- coords ----------
+const w2i = (x, y) => [(x - M.ox) / M.res, M.h - (y - M.oy) / M.res];
+const i2w = (ix, iy) => [ix * M.res + M.ox, (M.h - iy) * M.res + M.oy];
+const w2s = (x, y) => { const [ix, iy] = w2i(x, y); return [ix * view.s + view.tx, iy * view.s + view.ty]; };
+const s2w = (sx, sy) => i2w((sx - view.tx) / view.s, (sy - view.ty) / view.s);
+const normA = a => Math.atan2(Math.sin(a), Math.cos(a));
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+function reindex() { routeIndex = new Map(route.map((id, i) => [id, i])); }
+
+function newId() {
+  let h = '';
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  for (const x of b) h += x.toString(16).padStart(2, '0');
+  return 'registed_joy_' + h;
+}
+
+// ---------- history ----------
+function snapshot() {
+  return JSON.stringify({ w: [...wps.values()], r: route, k: skip, sel, sel2 });
+}
+function restore(s) {
+  const d = JSON.parse(s);
+  wps = new Map(d.w.map(w => [w.id, w])); route = d.r; skip = d.k; sel = wps.has(d.sel) ? d.sel : null; sel2 = wps.has(d.sel2) ? d.sel2 : null;
+  reindex();
+}
+function pushUndo() {
+  undoStack.push(snapshot()); if (undoStack.length > 300) undoStack.shift();
+  redoStack = []; setDirty(true);
+}
+function undo() { if (!undoStack.length) return; redoStack.push(snapshot()); restore(undoStack.pop()); setDirty(true); refresh(); }
+function redo() { if (!redoStack.length) return; undoStack.push(snapshot()); restore(redoStack.pop()); setDirty(true); refresh(); }
+function setDirty(v) { dirty = v; $('dirty').textContent = v ? '● 未保存' : ''; }
+
+// ---------- load / save ----------
+async function load() {
+  const r = await fetch('/api/data');
+  const d = await r.json();
+  if (!r.ok) { toast('読込失敗: ' + d.error, true); return; }
+  M = d.map; reconfig = d.reconfig || {};
+  zones = d.zones || []; zoneOf = new Map(); for (const z of zones) for (const id of z.ids) zoneOf.set(id, z.name);
+  wps = new Map(d.waypoints.map(w => [w.id, w]));
+  route = d.route; skip = d.skip; sel = null;
+  undoStack = []; redoStack = []; setDirty(false); reindex();
+  showFiles(d.files);
+  if (d.warnings && d.warnings.length) { setTimeout(() => toast(d.warnings.join(' / '), true), 300); setDirty(true); }
+  if (!img.src) { fitRoute(); img.onload = draw; img.src = '/map.png'; }
+  refresh();
+}
+
+function showFiles(f) {
+  const b = p => p.split('/').slice(-2).join('/');
+  $('files').innerHTML = `map: ${M.file.split('/').pop()}<br>読込: ${b(f.waypoints_in)} / ${b(f.route_in)}<br>` +
+    `保存先: <b>${b(f.waypoints_out)}</b> / <b>${b(f.route_out)}</b>` +
+    ((f.reconfig = f.reconfig || window._rcSpec) ? `<br>保護: ${(window._rcSpec = f.reconfig).replace(/^git:/, '')} (${Object.keys(reconfig).length} 点)` : '');
+}
+async function saveAs(overwrite) {
+  const name = $('saveName').value.trim();
+  if (!name) { toast('ファイル名を入力してください', true); $('saveName').focus(); return; }
+  const body = JSON.stringify({ waypoints: [...wps.values()], route, skip, name, overwrite: !!overwrite, switch_config: $('switchCfg').checked });
+  const r = await fetch('/api/save_as', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+  const d = await r.json();
+  if (d.exists) {
+    if (confirm(`同名のファイルがあります。上書きしますか？\n${d.exists.join('\n')}`)) saveAs(true);
+    return;
+  }
+  if (!d.ok) { toast('保存失敗: ' + d.error, true); return; }
+  setDirty(false);
+  showFiles({ waypoints_in: d.saved[0], route_in: d.saved[1], waypoints_out: d.saved[0], route_out: d.saved[1] });
+  toast(`${name} として保存しました` + (d.config_switched ? '（waypoint_server.yaml も切替済み）' : '') + '。以降の「保存」はこのファイルに書き込みます');
+}
+async function save() {
+  const body = JSON.stringify({ waypoints: [...wps.values()], route, skip });
+  const r = await fetch('/api/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+  const d = await r.json();
+  if (!d.ok) { toast('保存失敗: ' + d.error, true); return; }
+  setDirty(false);
+  toast(`保存しました（waypoint ${d.count} 点 / route ${d.route} 点）`);
+}
+
+let toastT = null;
+function toast(msg, err) {
+  const t = $('toast'); t.textContent = msg; t.className = err ? 'err' : ''; t.style.display = 'block';
+  clearTimeout(toastT); toastT = setTimeout(() => t.style.display = 'none', err ? 6000 : 2500);
+}
+
+// ---------- view ----------
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  cv.width = cv.clientWidth * dpr; cv.height = cv.clientHeight * dpr;
+  draw();
+}
+function fitRoute() {
+  const pts = (route.length ? route.map(id => wps.get(id)) : [...wps.values()]);
+  let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+  for (const p of pts) { const [ix, iy] = w2i(p.x, p.y); x0 = Math.min(x0, ix); x1 = Math.max(x1, ix); y0 = Math.min(y0, iy); y1 = Math.max(y1, iy); }
+  if (!pts.length) { x0 = 0; y0 = 0; x1 = M.w; y1 = M.h; }
+  const W = cv.clientWidth, H = cv.clientHeight, pad = 40;
+  view.s = Math.min((W - 2 * pad) / Math.max(1, x1 - x0), (H - 2 * pad) / Math.max(1, y1 - y0));
+  view.tx = W / 2 - (x0 + x1) / 2 * view.s; view.ty = H / 2 - (y0 + y1) / 2 * view.s;
+}
+function focusSel() {
+  if (!sel) return;
+  const w = wps.get(sel), [ix, iy] = w2i(w.x, w.y);
+  if (view.s < 2) view.s = 3;
+  view.tx = cv.clientWidth / 2 - ix * view.s; view.ty = cv.clientHeight / 2 - iy * view.s;
+  draw();
+}
+
+// ---------- draw ----------
+function isStop(w) { return w.props.some(p => p.key === 'stop' && p.value === 'true'); }
+function radiusOf(w) { const p = w.props.find(p => p.key === 'goal_radius'); return p ? parseFloat(p.value) : null; }
+
+function draw() {
+  if (!M) return;
+  const dpr = window.devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#555'; ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.setTransform(dpr * view.s, 0, 0, dpr * view.s, dpr * view.tx, dpr * view.ty);
+  ctx.imageSmoothingEnabled = view.s < 1;
+  if (img.complete) ctx.drawImage(img, 0, 0);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  const pxPerM = view.s / M.res;
+  // route line
+  ctx.lineWidth = 2; ctx.strokeStyle = 'rgba(30,136,229,.85)';
+  ctx.beginPath();
+  route.forEach((id, i) => { const w = wps.get(id), [sx, sy] = w2s(w.x, w.y); i ? ctx.lineTo(sx, sy) : ctx.moveTo(sx, sy); });
+  ctx.stroke();
+  // 直線化範囲のハイライト
+  const rg = rangeIdx();
+  if (rg) {
+    const [i0, i1] = rg, a = wps.get(route[i0]), b = wps.get(route[i1]);
+    ctx.lineWidth = 6; ctx.strokeStyle = 'rgba(0,188,212,.45)'; ctx.beginPath();
+    for (let i = i0; i <= i1; i++) { const w = wps.get(route[i]), [sx, sy] = w2s(w.x, w.y); i === i0 ? ctx.moveTo(sx, sy) : ctx.lineTo(sx, sy); }
+    ctx.stroke();
+    const [ax, ay] = w2s(a.x, a.y), [bx, by] = w2s(b.x, b.y);
+    ctx.lineWidth = 2; ctx.strokeStyle = '#00bcd4'; ctx.setLineDash([6, 4]);
+    ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke(); ctx.setLineDash([]);
+  }
+  // direction arrows on long segments
+  ctx.fillStyle = 'rgba(30,136,229,.95)';
+  for (let i = 0; i + 1 < route.length; i++) {
+    const a = wps.get(route[i]), b = wps.get(route[i + 1]);
+    const [ax, ay] = w2s(a.x, a.y), [bx, by] = w2s(b.x, b.y);
+    const L = Math.hypot(bx - ax, by - ay);
+    if (L < 40) continue;
+    const mx = (ax + bx) / 2, my = (ay + by) / 2, t = Math.atan2(by - ay, bx - ax);
+    ctx.beginPath();
+    ctx.moveTo(mx + 7 * Math.cos(t), my + 7 * Math.sin(t));
+    ctx.lineTo(mx + 6 * Math.cos(t + 2.5), my + 6 * Math.sin(t + 2.5));
+    ctx.lineTo(mx + 6 * Math.cos(t - 2.5), my + 6 * Math.sin(t - 2.5));
+    ctx.fill();
+  }
+
+  const r = Math.max(3, Math.min(8, pxPerM * 0.35));
+  const showDetail = pxPerM > 4;
+  const margin = 30;
+  for (const w of wps.values()) {
+    const [sx, sy] = w2s(w.x, w.y);
+    if (sx < -margin || sy < -margin || sx > W + margin || sy > H + margin) continue;
+    const inRoute = routeIndex.has(w.id);
+    // goal radius circle (only when zoomed in)
+    const rad = radiusOf(w);
+    if (showDetail && rad) {
+      ctx.strokeStyle = 'rgba(255,152,0,.7)'; ctx.lineWidth = 1; ctx.setLineDash([4, 3]);
+      ctx.beginPath(); ctx.arc(sx, sy, rad * pxPerM, 0, 7); ctx.stroke(); ctx.setLineDash([]);
+    }
+    // heading
+    if (showDetail || w.id === sel) {
+      const L = w.id === sel ? 26 : 14;
+      ctx.strokeStyle = w.id === sel ? '#ff6f00' : 'rgba(0,0,0,.6)'; ctx.lineWidth = w.id === sel ? 3 : 1.5;
+      ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx + L * Math.cos(-w.yaw), sy + L * Math.sin(-w.yaw)); ctx.stroke();
+    }
+    ctx.fillStyle = isStop(w) ? '#e53935' : inRoute ? '#1e88e5' : '#9e9e9e';
+    ctx.beginPath(); ctx.arc(sx, sy, r, 0, 7); ctx.fill();
+    ctx.lineWidth = 1; ctx.strokeStyle = '#fff'; ctx.stroke();
+    if (reconfig[w.id]) {
+      const tags = reconfig[w.id], isMC = tags.some(s => s.startsWith('map_changer')), isRC = tags.some(s => !s.startsWith('map_changer'));
+      if (isRC) { ctx.strokeStyle = '#8e24aa'; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.arc(sx, sy, r + 3, 0, 7); ctx.stroke(); }
+      if (isMC) {  // map_changer の切替点: オレンジの四角
+        const q = r + (isRC ? 7 : 4);
+        ctx.strokeStyle = '#ef6c00'; ctx.lineWidth = 3; ctx.strokeRect(sx - q, sy - q, 2 * q, 2 * q);
+      }
+    }
+    if (inRoute && routeIndex.get(w.id) === 0) { ctx.strokeStyle = '#2e7d32'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(sx, sy, r + 6, 0, 7); ctx.stroke(); }
+    if (w.id === sel2) { ctx.strokeStyle = '#00bcd4'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(sx, sy, r + 4, 0, 7); ctx.stroke(); }
+    if (w.id === sel) { ctx.strokeStyle = '#ffeb3b'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(sx, sy, r + 4, 0, 7); ctx.stroke(); }
+    if (showDetail && inRoute) {
+      ctx.font = '11px system-ui'; ctx.lineWidth = 3; ctx.strokeStyle = '#fff'; ctx.fillStyle = '#000';
+      const t = String(routeIndex.get(w.id) + 1);
+      ctx.strokeText(t, sx + r + 2, sy - r - 1); ctx.fillText(t, sx + r + 2, sy - r - 1);
+    }
+  }
+  // scale bar
+  let m = 1; for (const c of [1, 2, 5, 10, 20, 50, 100, 200]) { if (c * pxPerM >= 60) { m = c; break; } m = c; }
+  ctx.fillStyle = 'rgba(0,0,0,.65)'; ctx.fillRect(W - m * pxPerM - 30, H - 30, m * pxPerM + 22, 22);
+  ctx.fillStyle = '#fff'; ctx.fillRect(W - m * pxPerM - 22, H - 16, m * pxPerM, 3);
+  ctx.font = '11px system-ui'; ctx.fillText(m + ' m', W - m * pxPerM - 22, H - 19);
+  status();
+}
+
+function status() {
+  const [x, y] = s2w(mouse.x, mouse.y);
+  $('status').textContent = `x ${x.toFixed(2)}  y ${y.toFixed(2)}   拡大 ${(view.s / M.res).toFixed(1)} px/m`;
+}
+
+// ---------- 範囲の直線化 ----------
+function rangeIdx() {
+  if (!sel || !sel2 || !routeIndex.has(sel) || !routeIndex.has(sel2)) return null;
+  const i = routeIndex.get(sel), j = routeIndex.get(sel2);
+  return i === j ? null : [Math.min(i, j), Math.max(i, j)];
+}
+function straighten() {
+  const rg = rangeIdx();
+  if (!rg) { toast('点を選択し、Shift+クリックでもう一方の端点を指定してください', true); return; }
+  const [i0, i1] = rg;
+  if (i1 - i0 < 2) { toast('間に点がありません'); return; }
+  pushUndo();
+  const a = wps.get(route[i0]), b = wps.get(route[i1]);
+  const yaw = Math.atan2(b.y - a.y, b.x - a.x);
+  const cum = [0];
+  for (let i = i0 + 1; i <= i1; i++) cum.push(cum[cum.length - 1] + dist(wps.get(route[i - 1]), wps.get(route[i])));
+  const total = cum[cum.length - 1] || 1, n = i1 - i0;
+  for (let i = i0 + 1; i < i1; i++) {
+    const t = $('rngEqual').checked ? (i - i0) / n : cum[i - i0] / total;
+    const w = wps.get(route[i]);
+    w.x = a.x + (b.x - a.x) * t; w.y = a.y + (b.y - a.y) * t;
+    if ($('rngYaw').checked) w.yaw = yaw;
+  }
+  toast(`${n - 1} 点を直線上に移動しました（Ctrl+Z で元に戻せます）`);
+  refresh();
+}
+
+function deleteRange() {
+  const rg = rangeIdx();
+  if (!rg) { toast('点を選択し、Shift+クリックでもう一方の端点を指定してください', true); return; }
+  const ends = $('rngDelEnds').checked;
+  const [i0, i1] = rg, a = ends ? i0 : i0 + 1, b = ends ? i1 : i1 - 1;
+  if (b < a) { toast('削除する点がありません'); return; }
+  const targets = route.slice(a, b + 1);
+  const keep = targets.filter(id => reconfig[id]);
+  const del = targets.filter(id => !reconfig[id]);
+  if (!del.length) { toast('削除できる点がありません（reconfig参照点のみ）', true); return; }
+  if (!confirm(`route #${a + 1}〜#${b + 1} の ${del.length} 点を削除します。` + (keep.length ? `\n（reconfig参照の ${keep.length} 点は残します）` : '') + '\nよろしいですか？')) return;
+  pushUndo();
+  const ds = new Set(del);
+  for (const id of del) wps.delete(id);
+  route = route.filter(id => !ds.has(id)); reindex();
+  // 削除した範囲の直前の点（なければ直後）を選択
+  const prev = a - 1 >= 0 ? route[a - 1] : route[0];
+  sel = prev && wps.has(prev) ? prev : null; sel2 = null;
+  toast(`${del.length} 点を削除しました（Ctrl+Z で元に戻せます）`);
+  refresh();
+}
+
+// ---------- panel ----------
+function refresh() {
+  if (sel2 && (!wps.has(sel2) || sel2 === sel)) sel2 = null;
+  const rg = rangeIdx();
+  $('rngNone').style.display = rg ? 'none' : ''; $('rngBox').style.display = rg ? '' : 'none';
+  if (rg) {
+    const a = wps.get(route[rg[0]]), b = wps.get(route[rg[1]]);
+    $('rngInfo').textContent = `#${rg[0] + 1} → #${rg[1] + 1}（中間 ${rg[1] - rg[0] - 1} 点、直線 ${dist(a, b).toFixed(1)} m）`;
+  }
+  $('counts').textContent = `waypoint ${wps.size} 点 / route ${route.length} 点 / route外 ${wps.size - route.length} 点`;
+  $('skip').value = skip;
+  $('bUndo').disabled = !undoStack.length; $('bRedo').disabled = !redoStack.length;
+  const w = sel && wps.get(sel);
+  $('selNone').style.display = w ? 'none' : ''; $('selBox').style.display = w ? '' : 'none';
+  if (w) {
+    const i = routeIndex.get(w.id);
+    $('sIdx').textContent = i === undefined ? 'route外' : `${i + 1} / ${route.length}`;
+    $('sId').textContent = w.id;
+    if (document.activeElement !== $('sX')) $('sX').value = w.x.toFixed(3);
+    if (document.activeElement !== $('sY')) $('sY').value = w.y.toFixed(3);
+    if (document.activeElement !== $('sYaw')) $('sYaw').value = (w.yaw * 180 / Math.PI).toFixed(1);
+    let ds = '-';
+    if (i !== undefined) {
+      const p = i > 0 ? dist(w, wps.get(route[i - 1])).toFixed(2) + ' m' : '-';
+      const n = i + 1 < route.length ? dist(w, wps.get(route[i + 1])).toFixed(2) + ' m' : '-';
+      ds = `${p} / ${n}`;
+    }
+    $('sDist').textContent = ds;
+    $('sStop').checked = isStop(w);
+    const rad = radiusOf(w);
+    if (document.activeElement !== $('sRad')) $('sRad').value = rad === null ? '' : rad;
+    $('sOther').textContent = w.props.filter(p => p.key !== 'stop' && p.key !== 'goal_radius').map(p => `${p.key}=${p.value}`).join(', ') || '-';
+    $('sProt').textContent = reconfig[w.id] ? '※ 保護（reconfigure / map_changer が参照）: ' + reconfig[w.id].join(', ') + '（削除・route変更不可。位置の移動は可）' : '';
+    $('bDelete').disabled = !!reconfig[w.id];
+    $('bUnroute').disabled = i === undefined || !!reconfig[w.id];
+    $('bAppend').disabled = i !== undefined;
+  }
+  draw();
+}
+
+// ---------- edit ops ----------
+function setProp(w, key, value) {
+  w.props = w.props.filter(p => p.key !== key);
+  if (value !== null) w.props.push({ key, value: String(value) });
+}
+function yawToNext(w) {
+  const i = routeIndex.get(w.id);
+  if (i === undefined) return w.yaw;
+  if (i + 1 < route.length) { const n = wps.get(route[i + 1]); return Math.atan2(n.y - w.y, n.x - w.x); }
+  if (i > 0) { const p = wps.get(route[i - 1]); return Math.atan2(w.y - p.y, w.x - p.x); }
+  return w.yaw;
+}
+function addPoint(x, y, insertAt) {
+  const why = insertBlocked(insertAt);
+  if (why) { toast(why, true); return false; }
+  pushUndo();
+  const ref = sel ? wps.get(sel) : (route.length ? wps.get(route[route.length - 1]) : null);
+  const w = { id: newId(), x, y, z: ref ? ref.z : 0, yaw: 0, ex: 0, ey: 0, props: [] };
+  wps.set(w.id, w);
+  route.splice(insertAt, 0, w.id); reindex();
+  w.yaw = yawToNext(w);
+  // 直前の点の向きも新しい点へ向け直さない（既存点は崩さない）
+  sel = w.id; sel2 = null; refresh();
+  return true;
+}
+// route の insertAt の位置（route[insertAt-1] と route[insertAt] の間）に挿入すると
+// queue_wait 区間（start-2〜end）の中身が変わるなら理由を返す
+function insertBlocked(insertAt) {
+  const pa = route[insertAt - 1], pb = route[insertAt];
+  if (pa && pb && zoneOf.has(pa) && zoneOf.get(pa) === zoneOf.get(pb))
+    return `${zoneOf.get(pa)} の区間（start の2つ手前〜end）の中には追加できません`;
+  return null;
+}
+function setAddMode(v) {
+  addMode = v;
+  $('bAddMode').classList.toggle('primary', v);
+  $('bAddMode').textContent = v ? '追加モード ON (N / Esc で終了)' : '＋ 追加モード (N)';
+  $('addBanner').style.display = v ? 'block' : 'none';
+  cv.style.cursor = v ? 'copy' : 'crosshair';
+}
+// 追加モードのクリック: 選択点が route 上ならその直後、なければクリック位置に一番近い route の区間に挿入
+function addAt(sx, sy) {
+  const [x, y] = s2w(sx, sy);
+  let at;
+  if (sel && routeIndex.has(sel)) at = routeIndex.get(sel) + 1;
+  else { const seg = nearestSegment(sx, sy, Infinity); at = seg === null ? route.length : seg + 1; }
+  addPoint(x, y, at);
+}
+function deleteSel() {
+  if (!sel) return;
+  if (reconfig[sel]) { toast('reconfigure / map_changer が参照している点は削除できません', true); return; }
+  pushUndo();
+  const i = routeIndex.get(sel);
+  if (sel2 === sel) sel2 = null;
+  wps.delete(sel); route = route.filter(id => id !== sel); reindex();
+  sel = i !== undefined && route.length ? route[Math.min(i, route.length - 1)] : null;
+  refresh();
+}
+function selStep(d) {
+  if (!route.length) return;
+  const i = sel && routeIndex.has(sel) ? routeIndex.get(sel) + d : (d > 0 ? 0 : route.length - 1);
+  if (i < 0 || i >= route.length) return;
+  sel = route[i]; refresh(); ensureVisible();
+}
+function ensureVisible() {
+  const w = wps.get(sel), [sx, sy] = w2s(w.x, w.y);
+  if (sx < 40 || sy < 40 || sx > cv.clientWidth - 40 || sy > cv.clientHeight - 40) focusSel();
+}
+
+// 線分上の最も近い区間（Alt+クリック用）
+function nearestSegment(sx, sy, maxD = 12) {
+  let best = null, bd = maxD;
+  for (let i = 0; i + 1 < route.length; i++) {
+    const a = wps.get(route[i]), b = wps.get(route[i + 1]);
+    const [ax, ay] = w2s(a.x, a.y), [bx, by] = w2s(b.x, b.y);
+    const dx = bx - ax, dy = by - ay, L2 = dx * dx + dy * dy || 1;
+    const t = Math.max(0, Math.min(1, ((sx - ax) * dx + (sy - ay) * dy) / L2));
+    const d = Math.hypot(sx - ax - t * dx, sy - ay - t * dy);
+    if (d < bd) { bd = d; best = i; }
+  }
+  return best;
+}
+function hit(sx, sy) {
+  let best = null, bd = 10;
+  for (const w of wps.values()) {
+    const [px, py] = w2s(w.x, w.y), d = Math.hypot(px - sx, py - sy) - (w.id === sel ? 3 : 0);
+    if (d < bd) { bd = d; best = w.id; }
+  }
+  return best;
+}
+
+// ---------- mouse ----------
+cv.addEventListener('mousedown', e => {
+  const sx = e.offsetX, sy = e.offsetY;
+  if (e.button === 1 || e.button === 2) { drag = { mode: 'pan', x: sx, y: sy, moved: true }; return; }
+  if (e.ctrlKey || e.metaKey) {
+    const [x, y] = s2w(sx, sy);
+    const at = sel && routeIndex.has(sel) ? routeIndex.get(sel) + 1 : route.length;
+    addPoint(x, y, at); return;
+  }
+  if (e.altKey) {
+    const seg = nearestSegment(sx, sy);
+    if (seg === null) { toast('route の線の近くで Alt+クリックしてください'); return; }
+    const [x, y] = s2w(sx, sy); addPoint(x, y, seg + 1); return;
+  }
+  if (e.shiftKey && sel) {
+    const h2 = hit(sx, sy);
+    if (h2 && h2 !== sel) {
+      if (!routeIndex.has(h2) || !routeIndex.has(sel)) { toast('両端とも route に入っている点を選んでください', true); return; }
+      sel2 = h2; refresh(); return;
+    }
+    drag = { mode: 'rotate', pushed: false }; return;
+  }
+  const h = hit(sx, sy);
+  if (h) { if (h !== sel) sel2 = null; sel = h; drag = { mode: 'move', id: h, x: sx, y: sy, pushed: false }; refresh(); return; }
+  drag = { mode: 'pan', x: sx, y: sy, x0: sx, y0: sy, add: addMode };
+});
+window.addEventListener('mousemove', e => {
+  const rect = cv.getBoundingClientRect();
+  const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+  mouse = { x: sx, y: sy };
+  if (!drag) { if (M) status(); return; }
+  if (drag.mode === 'pan') { view.tx += sx - drag.x; view.ty += sy - drag.y; drag.x = sx; drag.y = sy; draw(); return; }
+  if (drag.mode === 'move') {
+    if (!drag.pushed) { if (Math.hypot(sx - drag.x, sy - drag.y) < 3) return; pushUndo(); drag.pushed = true; }
+    const w = wps.get(drag.id), [x, y] = s2w(sx, sy); w.x = x; w.y = y; refresh(); return;
+  }
+  if (drag.mode === 'rotate') {
+    if (!drag.pushed) { pushUndo(); drag.pushed = true; }
+    const w = wps.get(sel), [x, y] = s2w(sx, sy); w.yaw = Math.atan2(y - w.y, x - w.x); refresh();
+  }
+});
+window.addEventListener('mouseup', () => {
+  // 追加モードで空白をクリック（ほぼ動かさずに離した）したら点を追加
+  if (drag && drag.mode === 'pan' && drag.add && Math.hypot(drag.x - drag.x0, drag.y - drag.y0) < 4) addAt(drag.x0, drag.y0);
+  drag = null;
+});
+cv.addEventListener('contextmenu', e => e.preventDefault());
+cv.addEventListener('wheel', e => {
+  e.preventDefault();
+  const f = Math.exp(-e.deltaY * 0.0015), ns = Math.max(0.05, Math.min(40, view.s * f));
+  const k = ns / view.s;
+  view.tx = e.offsetX - (e.offsetX - view.tx) * k; view.ty = e.offsetY - (e.offsetY - view.ty) * k; view.s = ns;
+  draw();
+}, { passive: false });
+
+// ---------- keys ----------
+window.addEventListener('keydown', e => {
+  const inInput = ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName);
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); save(); return; }
+  if (inInput) return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); return; }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const w = sel && wps.get(sel);
+  switch (e.key) {
+    case 'Delete': case 'Backspace': if (e.shiftKey) deleteRange(); else deleteSel(); break;
+    case 'Escape': if (addMode) setAddMode(false); else if (sel2) sel2 = null; else sel = null; refresh(); break;
+    case 'n': case 'N': setAddMode(!addMode); break;
+    case 'l': case 'L': straighten(); break;
+    case '[': selStep(-1); break;
+    case ']': selStep(1); break;
+    case 'a': case 'A': if (w) { pushUndo(); w.yaw = yawToNext(w); refresh(); } break;
+    case 's': case 'S': if (w) { pushUndo(); setProp(w, 'stop', isStop(w) ? null : 'true'); refresh(); } break;
+    case 'f': case 'F': focusSel(); break;
+    default: return;
+  }
+  e.preventDefault();
+});
+
+// ---------- panel inputs ----------
+function numInput(id, apply) {
+  $(id).addEventListener('change', () => {
+    const v = parseFloat($(id).value); const w = sel && wps.get(sel);
+    if (!w || !isFinite(v)) { refresh(); return; }
+    pushUndo(); apply(w, v); refresh();
+  });
+}
+numInput('sX', (w, v) => w.x = v);
+numInput('sY', (w, v) => w.y = v);
+numInput('sYaw', (w, v) => w.yaw = normA(v * Math.PI / 180));
+$('sRad').addEventListener('change', () => {
+  const w = sel && wps.get(sel); if (!w) return;
+  const v = $('sRad').value.trim();
+  if (v !== '' && !(parseFloat(v) > 0)) { refresh(); return; }
+  pushUndo(); setProp(w, 'goal_radius', v === '' ? null : parseFloat(v)); refresh();
+});
+$('sStop').addEventListener('change', () => {
+  const w = sel && wps.get(sel); if (!w) return;
+  pushUndo(); setProp(w, 'stop', $('sStop').checked ? 'true' : null); refresh();
+});
+$('skip').addEventListener('change', () => {
+  const v = parseInt($('skip').value); if (!(v >= 0)) { refresh(); return; }
+  pushUndo(); skip = v; refresh();
+});
+$('bAlign').onclick = () => { const w = sel && wps.get(sel); if (w) { pushUndo(); w.yaw = yawToNext(w); refresh(); } };
+$('bFocus').onclick = focusSel;
+$('bDelete').onclick = deleteSel;
+$('bUnroute').onclick = () => {
+  if (!sel || !routeIndex.has(sel) || reconfig[sel]) return;
+  pushUndo(); route = route.filter(id => id !== sel); reindex(); refresh();
+};
+$('bAppend').onclick = () => {
+  if (!sel || routeIndex.has(sel)) return;
+  pushUndo(); route.push(sel); reindex(); refresh();
+};
+$('bMoveTo').onclick = () => {
+  const n = parseInt($('sMoveTo').value); if (!sel || !(n >= 1)) return;
+  if (reconfig[sel]) { toast('reconfig の保護点は route 上の位置を変えられません', true); return; }
+  pushUndo();
+  route = route.filter(id => id !== sel);
+  route.splice(Math.min(n - 1, route.length), 0, sel); reindex(); refresh();
+};
+$('bJump').onclick = () => {
+  const n = parseInt($('jump').value); if (!(n >= 1 && n <= route.length)) return;
+  sel = route[n - 1]; refresh(); focusSel();
+};
+$('bStraight').onclick = straighten;
+$('bAddMode').onclick = () => setAddMode(!addMode);
+$('bRngDelete').onclick = deleteRange;
+$('bRngClear').onclick = () => { sel2 = null; refresh(); };
+$('bSave').onclick = save;
+$('bSaveAs').onclick = () => saveAs(false);
+$('bUndo').onclick = undo;
+$('bRedo').onclick = redo;
+$('bReload').onclick = () => { if (!dirty || confirm('未保存の変更を破棄して再読込しますか？')) load(); };
+window.addEventListener('beforeunload', e => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
+
+// ---------- 自動保存（電源断・ブラウザ終了対策） ----------
+const AUTOSAVE_SEC = 20;
+let lastAutosaved = null;
+function autosaveBody() { return JSON.stringify({ waypoints: [...wps.values()], route, skip }); }
+async function autosaveNow() {
+  if (!M || !dirty) return;
+  const body = autosaveBody();
+  if (body === lastAutosaved) return;
+  try {
+    const r = await fetch('/api/autosave', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+    const d = await r.json();
+    if (d.ok) { lastAutosaved = body; $('asInfo').textContent = '自動保存 ' + d.saved_at.slice(11); }
+  } catch (e) { $('asInfo').textContent = '自動保存 失敗'; }
+}
+setInterval(autosaveNow, AUTOSAVE_SEC * 1000);
+window.addEventListener('pagehide', () => {
+  if (dirty) navigator.sendBeacon('/api/autosave', new Blob([autosaveBody()], { type: 'text/plain' }));
+});
+async function offerRestore() {
+  let a;
+  try { a = await (await fetch('/api/autosave')).json(); } catch (e) { return; }
+  if (!a || !a.waypoints || a.clean) return;
+  const cur = autosaveBody(), saved = JSON.stringify({ waypoints: a.waypoints, route: a.route, skip: a.skip });
+  if (cur === saved) return;
+  const b = p => (p || '').split('/').slice(-2).join('/');
+  const msg = `保存されていない編集が自動保存に残っています（${a.saved_at}）。\n` +
+    `元: ${b(a.base.waypoints)} / ${b(a.base.route)}\n` +
+    `waypoint ${a.waypoints.length} 点 / route ${a.route.length} 点（現在のファイル: ${wps.size} 点 / ${route.length} 点）\n\n復元しますか？`;
+  if (!confirm(msg)) return;
+  pushUndo();
+  wps = new Map(a.waypoints.map(w => [w.id, w])); route = a.route; skip = a.skip; sel = null; sel2 = null;
+  reindex(); setDirty(true); lastAutosaved = saved;
+  toast(`自動保存（${a.saved_at}）から復元しました。保存はまだです`);
+  refresh();
+}
+window.addEventListener('resize', resize);
+
+resize();
+load().then(() => { resize(); offerRestore(); });
+</script>
+</body>
+</html>
